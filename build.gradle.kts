@@ -37,6 +37,8 @@ dependencies {
     // 不要降到 1.51：patchright-core 1.51.3 的 locator.count() 是坏的（_progress is not defined）
     implementation("com.microsoft.playwright:playwright:1.62.0")
     implementation("com.baomidou:mybatis-plus-spring-boot3-starter:3.5.9")
+    // 3.5.9 起 PaginationInnerInterceptor 拆到独立模块（依赖 jsqlparser），分页插件要单独引
+    implementation("com.baomidou:mybatis-plus-jsqlparser:3.5.9")
     implementation("org.xerial:sqlite-jdbc:3.45.1.0")
     // 代码生成器（MyBatis-Plus Generator + Freemarker 模板）
     implementation("com.baomidou:mybatis-plus-generator:3.5.9")
@@ -57,6 +59,11 @@ dependencies {
     annotationProcessor(lombok)
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    // @MybatisTest 切片测试；3.0.x 对应 Spring Boot 3.x（4.x 是给 Spring Boot 4 的）
+    // 项目用的是 mybatis-plus 自己的 starter，不带原生 mybatis-spring-boot-autoconfigure，
+    // 而 @MybatisTest 依赖原生自动配置类，所以测试期单独补一份（只进 test classpath，不影响运行时）
+    testImplementation("org.mybatis.spring.boot:mybatis-spring-boot-starter-test:3.0.5")
+    testImplementation("org.mybatis.spring.boot:mybatis-spring-boot-autoconfigure:3.0.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

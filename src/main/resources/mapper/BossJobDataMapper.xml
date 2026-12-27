@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.getjobs.application.mapper.BossJobDataMapper">
+
+    <!-- 列表查询显式映射全部列，不依赖 map-underscore-to-camel-case 的隐式推断 -->
+    <resultMap id="jobDataMap" type="com.getjobs.application.entity.BossJobDataEntity">
+        <id column="id" property="id"/>
+        <result column="encrypt_id" property="encryptId"/>
+        <result column="encrypt_user_id" property="encryptUserId"/>
+        <result column="company_name" property="companyName"/>
+        <result column="job_name" property="jobName"/>
+        <result column="salary" property="salary"/>
+        <result column="location" property="location"/>
+        <result column="experience" property="experience"/>
+        <result column="degree" property="degree"/>
+        <result column="hr_name" property="hrName"/>
+        <result column="hr_position" property="hrPosition"/>
+        <result column="hr_active_status" property="hrActiveStatus"/>
+        <result column="delivery_status" property="deliveryStatus"/>
+        <result column="job_description" property="jobDescription"/>
+        <result column="job_url" property="jobUrl"/>
+        <result column="recruitment_status" property="recruitmentStatus"/>
+        <result column="company_address" property="companyAddress"/>
+        <result column="industry" property="industry"/>
+        <result column="introduce" property="introduce"/>
+        <result column="financing_stage" property="financingStage"/>
+        <result column="company_scale" property="companyScale"/>
+        <result column="created_at" property="createdAt"/>
+        <result column="updated_at" property="updatedAt"/>
+    </resultMap>
+
+    <!-- 聚合查询结果：SQL 的 name/cnt 两列映射到 BucketCount -->
+    <resultMap id="bucketCountMap" type="com.getjobs.application.dto.BucketCount">
+        <result column="name" property="name"/>
+        <result column="cnt" property="count"/>
+    </resultMap>
+
+    <!--
+      月薪中位数（K），与 BossService.parseSalary 同口径：
+      只认 "N-MK" / "NK"（可带 ·N薪 后缀，K 不分大小写），面议 / 空 / 无法解析返回 NULL。
+      开头不是 ASCII 数字的直接判 NULL：线上库里混有字体混淆后的 PUA 字符薪资（如 \ue032\ue032-\ue033\ue031K），
+      CAST 会把它当 0 参与区间比较，必须挡掉，否则 SQL 过滤结果和 Java parseSalary 对不上。
+      列表和统计的薪资区间过滤都用这一份表达式，避免两边规则漂移。
+    -->
+    <sql id="salaryMedianK">
+        CASE
+            WHEN salary IS NULL OR salary = '' OR salary LIKE '%面议%' OR instr(upper(salary), 'K') = 0 THEN NULL
+            WHEN salary NOT GLOB '[0-9]*' THEN NULL
+            WHEN instr(salary, '-') &gt; 0 THEN
+                (CAST(substr(salary, 1, instr(salary, '-') - 1) AS REAL)
+                 + CAST(substr(salary, instr(salary, '-') + 1, instr(upper(salary), 'K') - instr(salary, '-') - 1) AS REAL)) / 2.0
+            ELSE CAST(substr(salary, 1, instr(upper(salary), 'K') - 1) AS REAL)
+        END
+    </sql>
+
+    <!-- 动态筛选条件（不含 where 标签，方便各语句自行决定怎么包） -->
+    <sql id="jobFilterConditions">
+        <if test="q.statuses != null and q.statuses.size() &gt; 0">
+            AND delivery_status IN
+            <foreach collection="q.statuses" item="status" open="(" separator="," close=")">
+                #{status}
+            </foreach>
+        </if>
+        <if test="q.location != null and q.location.trim() != ''">
+            AND location = #{q.location}
+        </if>
+        <if test="q.experience != null and q.experience.trim() != ''">
+            AND experience = #{q.experience}
+        </if>
+        <if test="q.degree != null and q.degree.trim() != ''">
+            AND degree = #{q.degree}
+        </if>
+        <if test="q.keyword != null and q.keyword.trim() != ''">
+            AND (company_name LIKE '%' || #{q.keyword} || '%'
+                 OR job_name LIKE '%' || #{q.keyword} || '%'
+                 OR hr_name LIKE '%' || #{q.keyword} || '%')
+        </if>
+        <if test="q.filterHeadhunter">
+            AND (hr_position IS NULL OR hr_position NOT LIKE '%猎头%')
+        </if>
+        <if test="q.minK != null">
+            AND (<include refid="salaryMedianK"/>) IS NOT NULL
+            AND (<include refid="salaryMedianK"/>) &gt;= #{q.minK}
+        </if>
+        <if test="q.maxK != null">
+            AND (<include refid="salaryMedianK"/>) IS NOT NULL
+            AND (<include refid="salaryMedianK"/>) &lt;= #{q.maxK}
+        </if>
+    </sql>
+
+    <sql id="jobFilter">
+        <where>
+            <include refid="jobFilterConditions"/>
+        </where>
+    </sql>
+
+    <!--
+      岗位列表：动态筛选 + 真 SQL 分页。
+      分页由 PaginationInnerInterceptor 拦截：这里不写 LIMIT，返回类型 IPage 时自动补 LIMIT 并生成 count。
+      排序列/方向用 ${} 拼接（列名不能用 #{} 占位），值只来自 BossService 的白名单映射，不接受原始入参。
+    -->
+    <select id="selectJobPage" resultMap="jobDataMap">
+        SELECT id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location,
+               experience, degree, hr_name, hr_position, hr_active_status, delivery_status,
+               job_description, job_url, recruitment_status, company_address, industry,
+               introduce, financing_stage, company_scale, created_at, updated_at
+        FROM boss_data
+        <include refid="jobFilter"/>
+        ORDER BY ${q.orderByColumn} ${q.orderDirection}
+    </select>
+
+    <select id="countByStatus" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(delivery_status, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(delivery_status, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+    </select>
+
+    <select id="countByCity" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(location, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(location, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+        LIMIT 10
+    </select>
+
+    <select id="countByIndustry" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(industry, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(industry, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+        LIMIT 10
+    </select>
+
+    <select id="countByCompany" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(company_name, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(company_name, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+        LIMIT 10
+    </select>
+
+    <select id="countByExperience" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(experience, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(experience, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+    </select>
+
+    <select id="countByDegree" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(degree, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(degree, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+    </select>
+
+    <!-- created_at 是 ISO 文本（2026-11-01T02:13:09…），前 10 位即日期；空值归为「未知」 -->
+    <select id="countByDay" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(substr(created_at, 1, 10), ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <include refid="jobFilter"/>
+        GROUP BY COALESCE(NULLIF(substr(created_at, 1, 10), ''), '未知')
+        ORDER BY name ASC
+    </select>
+
+    <!-- HR 活跃度：只统计 hr_active_status 非空的记录，按 hr_name 分组 -->
+    <select id="countHrActivity" resultMap="bucketCountMap">
+        SELECT COALESCE(NULLIF(hr_name, ''), '未知') AS name, COUNT(*) AS cnt
+        FROM boss_data
+        <where>
+            <include refid="jobFilterConditions"/>
+            AND hr_active_status IS NOT NULL AND trim(hr_active_status) &lt;&gt; ''
+        </where>
+        GROUP BY COALESCE(NULLIF(hr_name, ''), '未知')
+        ORDER BY cnt DESC, name ASC
+    </select>
+
+    <!-- 统计里的薪资均值与分桶仍在 Java 里算，这里只按同一套筛选条件取 salary 一列 -->
+    <select id="selectSalaries" resultType="java.lang.String">
+        SELECT salary
+        FROM boss_data
+        <include refid="jobFilter"/>
+    </select>
+
+</mapper>

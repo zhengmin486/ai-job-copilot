@@ -2,6 +2,7 @@ package com.getjobs.application.controller;
 
 import com.getjobs.application.entity.BossJobDataEntity;
 import com.getjobs.application.service.BossService;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Arrays;
@@ -67,7 +68,9 @@ public class BossAnalyticsController {
             @RequestParam(value = "keyword", required = false) String keyword,
             @RequestParam(value = "filterHeadhunter", required = false) Boolean filterHeadhunter,
             @RequestParam(value = "page", required = false, defaultValue = "1") Integer page,
-            @RequestParam(value = "size", required = false, defaultValue = "20") Integer size
+            @RequestParam(value = "size", required = false, defaultValue = "20") Integer size,
+            @RequestParam(value = "sort", required = false) String sort,
+            @RequestParam(value = "order", required = false) String order
     ) {
         List<String> statusList = null;
         if (statuses != null && !statuses.trim().isEmpty()) {
@@ -86,8 +89,17 @@ public class BossAnalyticsController {
                 keyword,
                 page,
                 size,
-                filterHeadhunter != null && filterHeadhunter
+                filterHeadhunter != null && filterHeadhunter,
+                sort,
+                order
         );
+    }
+
+    /** 排序字段 / 方向不在白名单内时返回 400，不静默回落默认排序 */
+    @ExceptionHandler(IllegalArgumentException.class)
+    @ResponseStatus(HttpStatus.BAD_REQUEST)
+    public Map<String, Object> handleBadSort(IllegalArgumentException e) {
+        return Map.of("error", e.getMessage());
     }
 
     /**

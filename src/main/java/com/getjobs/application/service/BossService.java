@@ -3,6 +3,7 @@ package com.getjobs.application.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.getjobs.application.entity.BlacklistEntity;
 import com.getjobs.application.entity.BossConfigEntity;
 import com.getjobs.application.entity.BossIndustryEntity;
@@ -10,6 +11,9 @@ import com.getjobs.application.entity.BossOptionEntity;
 import com.getjobs.application.mapper.BlacklistMapper;
 import com.getjobs.application.mapper.BossJobDataMapper;
 import com.getjobs.application.entity.BossJobDataEntity;
+import com.getjobs.application.config.MybatisPlusConfig;
+import com.getjobs.application.dto.BossJobQuery;
+import com.getjobs.application.dto.BucketCount;
 import com.getjobs.application.mapper.BossConfigMapper;
 import com.getjobs.application.mapper.BossIndustryMapper;
 import com.getjobs.application.mapper.BossOptionMapper;
@@ -27,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -927,6 +932,7 @@ public class BossService {
 
     /**
      * 获取投递分析统计与图表数据（按筛选条件）
+     * 筛选与分组聚合都走 SQL（BossJobDataMapper.xml），返回结构与改造前保持一致。
      */
     public StatsResponse getBossStats(
             List<String> statuses,
@@ -952,122 +958,49 @@ public class BossService {
         charts.hrActivity = new ArrayList<>();
 
         try {
-            // 构造与列表相同的筛选条件
-            QueryWrapper<BossJobDataEntity> wrapper = new QueryWrapper<>();
-            if (statuses != null && !statuses.isEmpty()) {
-                wrapper.in("delivery_status", statuses);
-            }
-            if (StringUtils.isNotBlank(location)) wrapper.eq("location", location);
-            if (StringUtils.isNotBlank(experience)) wrapper.eq("experience", experience);
-            if (StringUtils.isNotBlank(degree)) wrapper.eq("degree", degree);
+            BossJobQuery query = new BossJobQuery();
+            query.setStatuses(statuses);
+            query.setLocation(location);
+            query.setExperience(experience);
+            query.setDegree(degree);
+            query.setMinK(minK);
+            query.setMaxK(maxK);
+            query.setKeyword(keyword);
+            query.setFilterHeadhunter(filterHeadhunter);
 
-            if (StringUtils.isNotBlank(keyword)) {
-                wrapper.and(w -> w.like("company_name", keyword)
-                        .or().like("job_name", keyword)
-                        .or().like("hr_name", keyword));
-            }
-            if (filterHeadhunter) {
-                wrapper.and(w -> w.isNull("hr_position").or().notLike("hr_position", "猎头"));
-            }
-            wrapper.orderByDesc("created_at");
-
-            List<BossJobDataEntity> all = bossJobDataMapper.selectList(wrapper);
-
-            // 内存进行薪资区间过滤（按中位数K）
-            List<BossJobDataEntity> filtered = new ArrayList<>();
-            double sumMedian = 0.0; long countMedian = 0;
-            for (BossJobDataEntity e : all) {
-                SalaryInfo info = parseSalary(e.getSalary());
-                boolean passSalary;
-                if (minK == null && maxK == null) {
-                    passSalary = true;
-                } else {
-                    if (info == null || info.medianK == null) passSalary = false; // 面议或不可解析
-                    else {
-                        boolean ok = true;
-                        if (minK != null) ok = ok && (info.medianK >= minK);
-                        if (maxK != null) ok = ok && (info.medianK <= maxK);
-                        passSalary = ok;
-                    }
-                }
-                if (passSalary) {
-                    filtered.add(e);
-                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; }
+            // KPI：状态计数直接来自 GROUP BY 结果，不再 selectList 全量查回后内存 stream 聚合
+            long total = 0;
+            for (BucketCount row : bossJobDataMapper.countByStatus(query)) {
+                total += row.getCount();
+                charts.byStatus.add(new NameValue(row.getName(), row.getCount()));
+                switch (row.getName()) {
+                    case "已投递" -> resp.kpi.delivered = row.getCount();
+                    case "未投递" -> resp.kpi.pending = row.getCount();
+                    case "已过滤" -> resp.kpi.filtered = row.getCount();
+                    case "投递失败" -> resp.kpi.failed = row.getCount();
+                    default -> { }
                 }
             }
+            resp.kpi.total = total;
 
-            // KPI
-            resp.kpi.total = filtered.size();
-            resp.kpi.delivered = filtered.stream().filter(e -> "已投递".equals(e.getDeliveryStatus())).count();
-            resp.kpi.pending = filtered.stream().filter(e -> "未投递".equals(e.getDeliveryStatus())).count();
-            resp.kpi.filtered = filtered.stream().filter(e -> "已过滤".equals(e.getDeliveryStatus())).count();
-            resp.kpi.failed = filtered.stream().filter(e -> "投递失败".equals(e.getDeliveryStatus())).count();
-            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
-
-            // Charts - 分组聚合（在内存中统计）
-            Map<String, Long> byStatus = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getDeliveryStatus()), Collectors.counting()));
-            byStatus.forEach((k, v) -> charts.byStatus.add(new NameValue(k, v)));
-
-            Map<String, Long> byCity = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getLocation()), Collectors.counting()));
-            byCity.entrySet().stream()
-                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
-                    .limit(10)
-                    .forEach(en -> charts.byCity.add(new NameValue(en.getKey(), en.getValue())));
-
-            // byIndustry TOP10
-            Map<String, Long> byIndustry = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getIndustry()), Collectors.counting()));
-            byIndustry.entrySet().stream()
-                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
-                    .limit(10)
-                    .forEach(en -> charts.byIndustry.add(new NameValue(en.getKey(), en.getValue())));
-
-            Map<String, Long> byCompany = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getCompanyName()), Collectors.counting()));
-            byCompany.entrySet().stream()
-                    .sorted((a, b) -> Long.compare(b.getValue(), a.getValue()))
-                    .limit(10)
-                    .forEach(en -> charts.byCompany.add(new NameValue(en.getKey(), en.getValue())));
-
-            Map<String, Long> byExp = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getExperience()), Collectors.counting()));
-            byExp.forEach((k, v) -> charts.byExperience.add(new NameValue(k, v)));
-
-            Map<String, Long> byDeg = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getDegree()), Collectors.counting()));
-            byDeg.forEach((k, v) -> charts.byDegree.add(new NameValue(k, v)));
-
-            // dailyTrend（created_at 到天）
-            Map<String, Long> byDay = filtered.stream()
-                    .collect(Collectors.groupingBy(e -> {
-                        LocalDateTime t = e.getCreatedAt();
-                        return t == null ? "未知" : String.format("%04d-%02d-%02d", t.getYear(), t.getMonthValue(), t.getDayOfMonth());
-                    }, Collectors.counting()));
-            byDay.entrySet().stream()
-                    .sorted(Map.Entry.comparingByKey())
-                    .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
-
-            // hrActivity（活跃状态非空的 hr_name 计数）
-            Map<String, Long> hrAct = filtered.stream()
-                    .filter(e -> e.getHrActiveStatus() != null && !e.getHrActiveStatus().trim().isEmpty())
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getHrName()), Collectors.counting()));
-            hrAct.forEach((k, v) -> charts.hrActivity.add(new NameValue(k, v)));
-
-            // salaryBuckets（动态上限）
-            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
+            // 薪资均值与分桶：SQL 只按同一套筛选条件取 salary 一列，解析口径仍以 parseSalary 为准
+            double sumMedian = 0.0;
             double maxMedian = 0.0;
             List<Double> medians = new ArrayList<>();
-            for (BossJobDataEntity e : filtered) {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue;
-                double m = info.medianK;
-                medians.add(m);
-                if (m > maxMedian) maxMedian = m;
+            for (String salary : bossJobDataMapper.selectSalaries(query)) {
+                SalaryInfo info = parseSalary(salary);
+                if (info != null && info.medianK != null) {
+                    sumMedian += info.medianK;
+                    medians.add(info.medianK);
+                    if (info.medianK > maxMedian) maxMedian = info.medianK;
+                }
             }
+            resp.kpi.avgMonthlyK = !medians.isEmpty()
+                    ? Math.round((sumMedian / medians.size()) * 100.0) / 100.0 : null;
+
             int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
             if (topEdge <= 20) topEdge = 25;
+            long b0_10 = 0, b10_15 = 0, b15_20 = 0, b20_top = 0, b_ge_top = 0;
             for (double m : medians) {
                 if (m < 10) b0_10++;
                 else if (m < 15) b10_15++;
@@ -1081,12 +1014,26 @@ public class BossService {
             charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
             charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
 
+            copyBuckets(bossJobDataMapper.countByCity(query), charts.byCity);
+            copyBuckets(bossJobDataMapper.countByIndustry(query), charts.byIndustry);
+            copyBuckets(bossJobDataMapper.countByCompany(query), charts.byCompany);
+            copyBuckets(bossJobDataMapper.countByExperience(query), charts.byExperience);
+            copyBuckets(bossJobDataMapper.countByDegree(query), charts.byDegree);
+            copyBuckets(bossJobDataMapper.countByDay(query), charts.dailyTrend);
+            copyBuckets(bossJobDataMapper.countHrActivity(query), charts.hrActivity);
+
             resp.charts = charts;
             return resp;
         } catch (Exception e) {
             log.error("获取Boss筛选统计失败: {}", e.getMessage(), e);
             resp.charts = charts;
             return resp;
+        }
+    }
+
+    private void copyBuckets(List<BucketCount> rows, List<NameValue> target) {
+        for (BucketCount row : rows) {
+            target.add(new NameValue(row.getName(), row.getCount()));
         }
     }
 
@@ -1098,8 +1045,25 @@ public class BossService {
 
     private String nullSafe(String s) { return s == null || s.isEmpty() ? "未知" : s; }
 
+    /** 排序白名单：前端字段名 -> 数据库列名。只有白名单里的列能进入 ORDER BY 的 ${} 拼接 */
+    private static final Map<String, String> SORT_COLUMNS = Map.of(
+            "createdAt", "created_at",
+            "id", "id",
+            "companyName", "company_name",
+            "jobName", "job_name",
+            "location", "location",
+            "deliveryStatus", "delivery_status",
+            "experience", "experience",
+            "degree", "degree"
+    );
+
     /**
      * 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K）
+     * 动态条件与分页都下沉到 SQL（BossJobDataMapper.xml#selectJobPage），
+     * 不再 selectList 全量查回后内存过滤 + subList。
+     *
+     * @param sort  排序字段（前端字段名，白名单内），缺省 createdAt
+     * @param order 排序方向 ASC / DESC，缺省 DESC
      */
     public PagedResult listBossJobs(
             List<String> statuses,
@@ -1111,60 +1075,54 @@ public class BossService {
             String keyword,
             int page,
             int size,
-            boolean filterHeadhunter
+            boolean filterHeadhunter,
+            String sort,
+            String order
     ) {
-        if (page <= 0) page = 1;
-        if (size <= 0) size = 20;
+        int safePage = Math.max(page, 1);
+        int safeSize = size <= 0 ? 20 : (int) Math.min(size, MybatisPlusConfig.MAX_PAGE_SIZE);
 
-        QueryWrapper<BossJobDataEntity> wrapper = new QueryWrapper<>();
-        if (statuses != null && !statuses.isEmpty()) {
-            wrapper.in("delivery_status", statuses);
-        }
-        if (StringUtils.isNotBlank(location)) wrapper.eq("location", location);
-        if (StringUtils.isNotBlank(experience)) wrapper.eq("experience", experience);
-        if (StringUtils.isNotBlank(degree)) wrapper.eq("degree", degree);
+        BossJobQuery query = new BossJobQuery();
+        query.setStatuses(statuses);
+        query.setLocation(location);
+        query.setExperience(experience);
+        query.setDegree(degree);
+        query.setMinK(minK);
+        query.setMaxK(maxK);
+        query.setKeyword(keyword);
+        query.setFilterHeadhunter(filterHeadhunter);
+        query.setOrderByColumn(resolveSortColumn(sort));
+        query.setOrderDirection(resolveSortDirection(order));
 
-        if (StringUtils.isNotBlank(keyword)) {
-            wrapper.and(w -> w.like("company_name", keyword)
-                    .or().like("job_name", keyword)
-                    .or().like("hr_name", keyword));
-        }
-
-        // 查询阶段过滤猎头：hr_position 不包含“猎头”或为空
-        if (filterHeadhunter) {
-            wrapper.and(w -> w.isNull("hr_position").or().notLike("hr_position", "猎头"));
-        }
-
-        wrapper.orderByDesc("created_at");
-
-        // 取符合条件的记录（猎头已在查询阶段过滤），随后在内存进行薪资区间过滤与分页
-        List<BossJobDataEntity> all = bossJobDataMapper.selectList(wrapper);
-
-        List<BossJobDataEntity> filtered = new ArrayList<>();
-        for (BossJobDataEntity e : all) {
-            if (minK == null && maxK == null) {
-                filtered.add(e);
-            } else {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue; // 面议或不可解析
-                boolean ok = true;
-                if (minK != null) ok = ok && (info.medianK >= minK);
-                if (maxK != null) ok = ok && (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
-
-        int total = filtered.size();
-        int from = Math.max(0, (page - 1) * size);
-        int to = Math.min(total, from + size);
-        List<BossJobDataEntity> pageItems = from >= to ? Collections.emptyList() : filtered.subList(from, to);
+        Page<BossJobDataEntity> pageParam = new Page<>(safePage, safeSize);
+        List<BossJobDataEntity> items = bossJobDataMapper.selectJobPage(pageParam, query);
 
         PagedResult result = new PagedResult();
-        result.items = pageItems;
-        result.total = total;
-        result.page = page;
-        result.size = size;
+        result.items = items;
+        result.total = pageParam.getTotal();
+        result.page = safePage;
+        result.size = safeSize;
         return result;
+    }
+
+    /** 排序字段白名单校验：非法字段直接拒绝，不静默回落 */
+    private static String resolveSortColumn(String sort) {
+        if (StringUtils.isBlank(sort)) return "created_at";
+        String column = SORT_COLUMNS.get(sort.trim());
+        if (column == null) {
+            throw new IllegalArgumentException("不支持的排序字段: " + sort + "，可选: " + SORT_COLUMNS.keySet());
+        }
+        return column;
+    }
+
+    /** 排序方向白名单校验：只接受 ASC / DESC */
+    private static String resolveSortDirection(String order) {
+        if (StringUtils.isBlank(order)) return "DESC";
+        String normalized = order.trim().toUpperCase(Locale.ROOT);
+        if (!"ASC".equals(normalized) && !"DESC".equals(normalized)) {
+            throw new IllegalArgumentException("不支持的排序方向: " + order + "，可选: ASC, DESC");
+        }
+        return normalized;
     }
 
     /**
